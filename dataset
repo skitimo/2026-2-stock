@@ -1,77 +1,86 @@
-from pathlib import Path
-import numpy as np
 import pandas as pd
+import numpy as np
 import matplotlib.pyplot as plt
-from statsmodels.tsa.seasonal import STL
+import yfinance as yf
+from statsmodels.tsa.seasonal import seasonal_decompose
+from sklearn.metrics import mean_squared_error, r2_score, mean_absolute_percentage_error
 
-DATA_DIR = Path("data")
-ASSETS = ["SPY", "QQQ"]
+# 1. ดึงข้อมูลจาก yfinance
+ticker = "SPY"
+raw_df = yf.download(ticker, start="1995-01-01", auto_adjust=True, progress=False)
 
+if isinstance(raw_df.columns, pd.MultiIndex):
+    raw_df.columns = raw_df.columns.get_level_values(0)
 
-def analyze_and_show_chart(ticker: str):
-    file_path = DATA_DIR / f"{ticker}_daily.csv"
-    if not file_path.exists():
-        print(f"ไม่พบไฟล์ {file_path} กรุณารันโค้ดดึงข้อมูลก่อน")
-        return
+df = raw_df[['Close']].resample('MS').first().dropna()
+df.index.name = 'date'
+df.rename(columns={'Close': 'y'}, inplace=True)
 
-    df = pd.read_csv(file_path, index_col="Date", parse_dates=True)
-    monthly_close = df["Close"].resample("ME").last().dropna()
+# แบ่งข้อมูล Train และ Test (12 เดือนสุดท้าย)
+test_months = 12
+train = df.iloc[:-test_months]
+test = df.iloc[-test_months:]
 
-    # แยกองค์ประกอบ Trend, Seasonal, Residual
-    stl = STL(monthly_close, period=12, robust=True)
-    result = stl.fit()
+# 2. ใช้ Multiplicative Decomposition บน Train set (Y = Trend * Seasonal * Residual)
+result = seasonal_decompose(train['y'], model='multiplicative', extrapolate_trend='freq')
 
-    decomp_df = pd.DataFrame({
-        "Close": monthly_close,
-        "Trend": result.trend,
-        "Seasonal": result.seasonal,
-        "Residual": result.resid
-    })
+# 3. สร้างการทำนาย (Forecast) แบบคูณ
+# ส่วน Trend: ใส่ Log เพื่อให้เส้นแนวโน้มโค้งแบบทบต้น (Exponential) ตามธรรมชาติของหุ้น
+log_trend_vals = np.log(result.trend.values)
+x_vals = np.arange(len(log_trend_vals))
+z = np.polyfit(x_vals, log_trend_vals, 1)
+p = np.poly1d(z)
 
-    # คำนวณค่าความแรงของ Trend และ Seasonal
-    var_resid = np.var(result.resid)
-    trend_strength = max(0, 1 - var_resid / np.var(result.trend + result.resid))
-    seasonal_strength = max(0, 1 - var_resid / np.var(result.seasonal + result.resid))
+x_test = np.arange(len(train), len(train) + len(test))
+trend_forecast = np.exp(p(x_test))  # แปลงกลับจาก Log เป็นราคาจริง
 
-    print("=" * 60)
-    print(f"สรุปผลการแยกองค์ประกอบ: {ticker} ({decomp_df.index.min().year}-{decomp_df.index.max().year})")
-    print(f"• Trend Strength    : {trend_strength:.4f}")
-    print(f"• Seasonal Strength : {seasonal_strength:.4f}")
-    print("=" * 60)
-    print(decomp_df.tail(6).round(2).to_string())
-    print("\n")
+# ส่วน Seasonal: ดึงค่าตัวคูณฤดูกาล 12 เดือนสุดท้ายมาวนซ้ำ
+seasonal_12 = result.seasonal.iloc[-12:].values
+seasonal_forecast = np.tile(seasonal_12, int(np.ceil(len(test) / 12)))[:len(test)]
 
-    # วาดกราฟ 4 ชั้น (แสดงบนหน้าจออย่างเดียว ไม่บันทึกไฟล์ลงเครื่อง)
-    fig, axes = plt.subplots(4, 1, figsize=(12, 8), sharex=True)
-    fig.suptitle(f"{ticker} Time Series Decomposition", fontsize=14, fontweight="bold")
+# รวมค่าพยากรณ์ด้วย "การคูณ" (Trend * Seasonal)
+y_fitted_train = result.trend * result.seasonal
+y_pred_test = trend_forecast * seasonal_forecast
 
-    axes[0].plot(decomp_df.index, decomp_df["Close"], color="#1f77b4")
-    axes[0].set_ylabel("Close ($)")
-    axes[0].set_title("1. Observed Price", loc="left", fontsize=10)
-    axes[0].grid(True, linestyle="--", alpha=0.5)
+# 4. คำนวณ Metrics
+def calculate_metrics(y_true, y_pred):
+    mape = mean_absolute_percentage_error(y_true, y_pred)
+    rmse = np.sqrt(mean_squared_error(y_true, y_pred))
+    r2 = r2_score(y_true, y_pred)
+    return mape, rmse, r2
 
-    axes[1].plot(decomp_df.index, decomp_df["Trend"], color="#ff7f0e")
-    axes[1].set_ylabel("Trend ($)")
-    axes[1].set_title("2. Trend", loc="left", fontsize=10)
-    axes[1].grid(True, linestyle="--", alpha=0.5)
+mape_train, rmse_train, r2_train = calculate_metrics(train['y'], y_fitted_train)
+mape_test, rmse_test, r2_test = calculate_metrics(test['y'], y_pred_test)
 
-    axes[2].plot(decomp_df.index, decomp_df["Seasonal"], color="#2ca02c")
-    axes[2].axhline(0, color="black", linewidth=0.8, linestyle=":")
-    axes[2].set_ylabel("Seasonal ($)")
-    axes[2].set_title("3. Seasonal", loc="left", fontsize=10)
-    axes[2].grid(True, linestyle="--", alpha=0.5)
+print("--- Train Set Metrics (Multiplicative) ---")
+print(f"MAPE: {mape_train:.5%} | RMSE: {rmse_train:.2f} | R2: {r2_train:.5f}")
 
-    axes[3].bar(decomp_df.index, decomp_df["Residual"], width=20, color="#d62728", alpha=0.7)
-    axes[3].axhline(0, color="black", linewidth=0.8)
-    axes[3].set_ylabel("Residual ($)")
-    axes[3].set_title("4. Residual", loc="left", fontsize=10)
-    axes[3].grid(True, linestyle="--", alpha=0.5)
+print("\n--- Test Set Metrics (Multiplicative) ---")
+print(f"MAPE: {mape_test:.5%} | RMSE: {rmse_test:.2f} | R2: {r2_test:.5f}")
 
-    plt.xlabel("Year")
-    plt.tight_layout()
-    plt.show()  # คำสั่งนี้จะเปิดหน้าต่างกราฟขึ้นมาบนหน้าจอ
+# 5. วาดกราฟเปรียบเทียบ
+plt.figure(figsize=(12, 10))
 
+plt.subplot(3, 1, 1)
+plt.plot(train.index, train['y'], label='Train', color='blue')
+plt.plot(test.index, test['y'], label='Test', color='green')
+plt.title(f'1. {ticker} Monthly Closing Price (Train vs Test)')
+plt.legend()
+plt.grid(True)
 
-if __name__ == "__main__":
-    for ticker in ASSETS:
-        analyze_and_show_chart(ticker)
+plt.subplot(3, 1, 2)
+plt.plot(train.index, train['y'], label='Actual', color='blue')
+plt.plot(train.index, y_fitted_train, label='Predicted (Multiplicative DEC)', color='orange', linestyle='--')
+plt.title('2. Actual vs Train Fitted (Multiplicative)')
+plt.legend()
+plt.grid(True)
+
+plt.subplot(3, 1, 3)
+plt.plot(test.index, test['y'], label='Actual (Test)', color='green')
+plt.plot(test.index, y_pred_test, label='Forecast (Multiplicative)', color='red', linestyle='--')
+plt.title('3. Actual vs Test Forecast (Multiplicative)')
+plt.legend()
+plt.grid(True)
+
+plt.tight_layout()
+plt.show()
