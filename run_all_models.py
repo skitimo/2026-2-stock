@@ -5,19 +5,19 @@ under strict cash-flow parity ($1,000/month, US3M yield on idle cash, 10 bps fee
 
 Single-Asset Models (SPY & QQQ separately):
   0. Vanilla DCA (Benchmark)
-  1. Volatility Targeting (Tier 1 Quant Baseline)
-  2. Stage 1: Walk-Forward HMM + HAR-RV
-  3. Stage 2: Quantile LightGBM (Macro + Tech)
-  4. Stage 1+2: Regime-Aware Quantile LightGBM
+  1. Vol Targeting (Tier 1 Baseline)
+  2. Stage1: HMM+HARVol (Walk-Forward Causal Regime + Volatility)
+  3. Stage2: Quantile LGBM (Macro + Tech Volatility & Q10 Risk)
+  4. Stage1+2: Regime QLGBM (HMM + Quantile LightGBM)
   5. Causal EMD-TI-LSTM (Literature DL — Zero Look-Ahead)
-  6. Causal EMD-TI-Macro-LSTM (Sharpe-Loss DL)
-  7. Full 3-Stage Hybrid (HMM + Quantile LGBM + PyTorch SharpeNet)
+  6. Causal EMD-TI-Macro-LSTM (Upgraded Macro + Kelly Utility DL)
+  7. Proposed: Monotonic Kelly Hybrid (Economics-Informed PyTorch Stage 3)
 
-Multi-Asset Rotation Showdown (SPY + QQQ + US3M):
+Multi-Asset Hero Showdown (SPY + QQQ + US3M):
   - Vanilla DCA (SPY 100%)
-  - Vanilla DCA (QQQ 100%)
   - Vanilla DCA (50/50 SPY+QQQ)
-  - 3-Stage Hybrid Multi-Asset (SPY + QQQ + US3M)
+  - Vanilla DCA (QQQ 100%)
+  - Proposed Hero: Multi-Asset Regime Rotator (SPY + QQQ + US3M)
 
 Usage:
     cd 2026-2-stock
@@ -29,19 +29,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# Allow running directly without manually setting PYTHONPATH
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import warnings
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import shap
 
 from src.backtest import BacktestResult, run_multi_asset_dca, run_single_asset_dca
 from src.evaluation import (
@@ -50,6 +43,16 @@ from src.evaluation import (
     rolling_cohort_win_rate,
 )
 from src.features import build_features, build_targets, load_daily_data
+from src.plotting import (
+    plot_clean_drawdown_comparison,
+    plot_clean_wealth_comparison,
+    plot_hmm_regimes,
+    plot_metrics_bar_dashboard,
+    plot_multi_asset_hero,
+    plot_risk_return_scatter,
+    plot_shap_importance,
+    plot_subperiod_heatmap,
+)
 from src.strategies.baselines import vanilla_dca_signal, volatility_targeting_signal
 from src.strategies.emd_ti_lstm import run_walkforward_emd_ti_lstm
 from src.strategies.hmm_regime import run_walkforward_stage1, stage1_regime_weight_signal
@@ -79,136 +82,6 @@ SUBPERIODS = [
 ]
 
 
-def plot_hmm_regimes(ticker: str, df: pd.DataFrame, stage1_df: pd.DataFrame) -> None:
-    sub_p = df.loc[OOS_START:OOS_END, "Close"]
-    sub_s1 = stage1_df.loc[OOS_START:OOS_END]
-
-    fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
-    fig.suptitle(
-        f"{ticker} Stage 1: Strictly Causal Walk-Forward HMM Regimes ({OOS_START[:4]}-{OOS_END[:4]})",
-        fontsize=12.5,
-        fontweight="bold",
-    )
-
-    axes[0].plot(sub_p.index, sub_p, color="#111111", linewidth=1.3, label=f"{ticker} Close")
-    crisis = sub_s1["hmm_state"] == 2
-    trans = sub_s1["hmm_state"] == 1
-    axes[0].fill_between(
-        sub_p.index, sub_p.min(), sub_p.max(), where=crisis, color="#d62728", alpha=0.22, label="Crisis Regime"
-    )
-    axes[0].fill_between(
-        sub_p.index, sub_p.min(), sub_p.max(), where=trans, color="#ff7f0e", alpha=0.14, label="Transition Regime"
-    )
-    axes[0].set_yscale("log")
-    axes[0].set_ylabel("Close (Log Scale)")
-    axes[0].legend(loc="upper left", fontsize=8.5)
-    axes[0].grid(True, linestyle="--", alpha=0.4)
-
-    axes[1].plot(sub_s1.index, sub_s1["hmm_p_crisis"] * 100.0, color="#d62728", linewidth=1.2, label="P(Crisis) %")
-    axes[1].plot(sub_s1.index, sub_s1["har_vol_pred"] * 100.0, color="#1f77b4", linewidth=1.1, alpha=0.85, label="HAR-RV Vol Forecast (%)")
-    axes[1].set_ylabel("Probability / Ann. Vol (%)")
-    axes[1].legend(loc="upper right", fontsize=8.5)
-    axes[1].grid(True, linestyle="--", alpha=0.4)
-
-    plt.xlabel("Year")
-    plt.tight_layout()
-    plt.savefig(FIG_DIR / f"hmm_regimes_{ticker}.png", dpi=200)
-    plt.close(fig)
-
-
-def plot_shap_importance(ticker: str, explain_bundle: dict) -> None:
-    if not explain_bundle:
-        return
-    clf = explain_bundle["clf"]
-    X_sample = explain_bundle["X_sample"]
-
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        explainer = shap.TreeExplainer(clf)
-        shap_vals = explainer.shap_values(X_sample)
-        if isinstance(shap_vals, list):
-            shap_vals = shap_vals[-1]
-        elif shap_vals.ndim == 3:
-            shap_vals = shap_vals[:, :, -1]
-
-    mean_abs = np.abs(shap_vals).mean(axis=0)
-    imp = pd.Series(mean_abs, index=explain_bundle["feature_names"]).sort_values(ascending=True).tail(15)
-
-    fig, ax = plt.subplots(figsize=(9, 6))
-    imp.plot(kind="barh", ax=ax, color="#1f77b4")
-    ax.set_title(
-        f"{ticker} Stage 2 SHAP Feature Importance (Top 15 Volatility & Risk Predictors)",
-        fontsize=11.5,
-        fontweight="bold",
-    )
-    ax.set_xlabel("Mean |SHAP value|")
-    ax.grid(True, axis="x", linestyle="--", alpha=0.4)
-    plt.tight_layout()
-    plt.savefig(FIG_DIR / f"shap_importance_{ticker}.png", dpi=200)
-    plt.close(fig)
-
-
-def plot_model_showdown(title: str, results: dict[str, BacktestResult], out_name: str) -> None:
-    fig, axes = plt.subplots(3, 1, figsize=(13, 11), sharex=True)
-    fig.suptitle(title, fontsize=13, fontweight="bold")
-
-    palette = [
-        "#222222",
-        "#7f7f7f",
-        "#1f77b4",
-        "#17becf",
-        "#2ca02c",
-        "#9467bd",
-        "#ff7f0e",
-        "#d62728",
-    ]
-
-    for idx, (name, res) in enumerate(results.items()):
-        ec = res.equity_curve
-        color = palette[idx % len(palette)]
-        is_bench = "Vanilla DCA" in name
-        is_hero = "3-Stage Hybrid" in name or "EMD-TI-Macro" in name
-        lw = 2.4 if (is_bench or is_hero) else 1.4
-        ls = "--" if is_bench else "-"
-
-        axes[0].plot(ec.index, ec["nav"] / 1000.0, label=name, color=color, linewidth=lw, linestyle=ls)
-        dd = (ec["twr_index"] / ec["twr_index"].cummax() - 1.0) * 100.0
-        axes[1].plot(ec.index, dd, label=name, color=color, linewidth=lw, linestyle=ls)
-
-        if not is_bench:
-            axes[2].plot(ec.index, ec["equity_weight"] * 100.0, label=name, color=color, alpha=0.78, linewidth=1.2)
-
-    first_ec = next(iter(results.values())).equity_curve
-    axes[0].plot(
-        first_ec.index,
-        first_ec["total_invested"] / 1000.0,
-        label="Total Cash Contributed",
-        color="#aaaaaa",
-        linestyle=":",
-        linewidth=1.2,
-    )
-
-    axes[0].set_ylabel("Portfolio Value ($K)")
-    axes[0].set_title("1. Portfolio Wealth Growth ($1,000/month, US3M Cash Yield, 10 bps Fee)", loc="left", fontsize=10)
-    axes[0].legend(loc="upper left", fontsize=8, ncol=2)
-    axes[0].grid(True, linestyle="--", alpha=0.4)
-
-    axes[1].set_ylabel("Drawdown (%)")
-    axes[1].set_title("2. Time-Weighted Drawdown", loc="left", fontsize=10)
-    axes[1].grid(True, linestyle="--", alpha=0.4)
-
-    axes[2].set_ylabel("Total Equity Weight (%)")
-    axes[2].set_title("3. Dynamic Risk Allocation (Remainder Earns US3M)", loc="left", fontsize=10)
-    axes[2].legend(loc="lower left", fontsize=7.5, ncol=2)
-    axes[2].grid(True, linestyle="--", alpha=0.4)
-    axes[2].set_ylim(-5, 105)
-
-    plt.xlabel("Year")
-    plt.tight_layout()
-    plt.savefig(FIG_DIR / out_name, dpi=200)
-    plt.close(fig)
-
-
 def eval_subperiod_twr(res: BacktestResult, start: str, end: str) -> tuple[float, float, float]:
     """Compute sub-period TWR total return (%), Sharpe, and Max DD (%)."""
     ec = res.equity_curve.loc[start:end]
@@ -223,13 +96,71 @@ def eval_subperiod_twr(res: BacktestResult, start: str, end: str) -> tuple[float
     return ret_tot, sharpe, mdd
 
 
+def rolling_multi_win_rate(
+    prices_multi: pd.DataFrame,
+    rf_multi: pd.Series,
+    w_hero: pd.DataFrame,
+    w_bench: pd.DataFrame,
+    bench_label: str,
+    horizon_years: int = 5,
+    step_months: int = 3,
+) -> dict:
+    sub = prices_multi.loc[OOS_START:OOS_END]
+    months = sub.index.to_period("M").unique()
+
+    w_wins = s_wins = m_wins = 0
+    ex_xirrs, mdd_imps = [], []
+
+    for i in range(0, len(months), step_months):
+        st = months[i].to_timestamp()
+        en = st + pd.DateOffset(years=horizon_years)
+        if en > sub.index[-1]:
+            break
+
+        r_b = run_multi_asset_dca(
+            prices_multi, rf_multi, w_bench, bench_label,
+            monthly_contribution=MONTHLY_CONTRIB, fee_bps=FEE_BPS,
+            rebalance_freq="monthly", start_date=st, end_date=en,
+        )
+        r_h = run_multi_asset_dca(
+            prices_multi, rf_multi, w_hero, "Multi-Asset Rotator",
+            monthly_contribution=MONTHLY_CONTRIB, fee_bps=FEE_BPS,
+            rebalance_freq="monthly", start_date=st, end_date=en,
+        )
+        mb, mh = evaluate_backtest(r_b), evaluate_backtest(r_h)
+        w_wins += int(mh["Final_Wealth"] > mb["Final_Wealth"])
+        s_wins += int(mh["Sharpe"] > mb["Sharpe"])
+        m_wins += int(mh["Max_DD_Pct"] > mb["Max_DD_Pct"])
+        ex_xirrs.append(float(mh["XIRR_Pct"] - mb["XIRR_Pct"]))
+        mdd_imps.append(float(mh["Max_DD_Pct"] - mb["Max_DD_Pct"]))
+
+    n = len(ex_xirrs)
+    return {
+        "Strategy": f"Hero Rotator vs {bench_label}",
+        "Asset": "MULTI",
+        "Horizon_Y": horizon_years,
+        "Cohorts": n,
+        "Wealth_WinRate_Pct": 100.0 * w_wins / n if n else 0.0,
+        "Sharpe_WinRate_Pct": 100.0 * s_wins / n if n else 0.0,
+        "MDD_WinRate_Pct": 100.0 * m_wins / n if n else 0.0,
+        "Median_Excess_XIRR_Pct": float(np.median(ex_xirrs)) if n else 0.0,
+        "Median_MDD_Improve_Pct": float(np.median(mdd_imps)) if n else 0.0,
+    }
+
+
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
     TABLE_DIR.mkdir(parents=True, exist_ok=True)
 
-    print("=" * 105)
+    # Remove old cluttered combined plots if present
+    for old_f in ("all_models_SPY.png", "all_models_QQQ.png", "all_models_MULTI.png"):
+        p = FIG_DIR / old_f
+        if p.exists():
+            p.unlink()
+
+    print("=" * 110)
     print("RUNNING FULL 20-YEAR WALK-FORWARD RESEARCH BENCHMARK (2006-2025 | $1,000/mo | US3M | 10 bps)")
-    print("=" * 105)
+    print("=" * 110)
 
     cache: dict[str, dict] = {}
     all_summary: list[dict] = []
@@ -244,25 +175,25 @@ def main() -> None:
 
         print(f"    [Stage 1] Fitting Walk-Forward HMM + HAR-RV ({ticker})...")
         stage1_df = run_walkforward_stage1(features, targets, oos_start_year=2001)
-        plot_hmm_regimes(ticker, df, stage1_df)
+        plot_hmm_regimes(ticker, df, stage1_df, FIG_DIR / f"07_hmm_regimes_{ticker}.png")
 
-        print(f"    [Stage 2] Fitting Walk-Forward Quantile LightGBM (Base & Regime-Aware) ({ticker})...")
+        print(f"    [Stage 2] Fitting Walk-Forward Quantile LightGBM ({ticker})...")
         s2_base_df, _ = run_walkforward_quantile_lgbm(
             features, targets, stage1_df=None, oos_start_year=2004
         )
         s2_reg_df, explain_bundle = run_walkforward_quantile_lgbm(
             features, targets, stage1_df=stage1_df, oos_start_year=2004
         )
-        plot_shap_importance(ticker, explain_bundle)
+        plot_shap_importance(ticker, explain_bundle, FIG_DIR / f"08_shap_importance_{ticker}.png")
 
-        print(f"    [Deep Learning] Fitting Causal EMD-TI-LSTM & Causal EMD-TI-Macro-LSTM ({ticker})...")
+        print(f"    [Deep Learning] Fitting Causal EMD-TI-LSTM & EMD-TI-Macro-LSTM ({ticker})...")
         emd_weights = run_walkforward_emd_ti_lstm(
             df, features, targets, stage1_df=stage1_df, oos_start_year=2006
         )
 
-        print(f"    [Stage 3] Fitting Full 3-Stage Hybrid SharpeNet ({ticker})...")
+        print(f"    [Stage 3] Fitting Proposed Monotonic Kelly Hybrid ({ticker})...")
         w_stage3 = run_walkforward_stage3_single(
-            df, features, stage1_df, s2_reg_df, oos_start_year=2006
+            df, features, stage1_df, s2_reg_df, base_vol=target_vol, oos_start_year=2006
         )
 
         cache[ticker] = {
@@ -270,6 +201,7 @@ def main() -> None:
             "features": features,
             "stage1": stage1_df,
             "stage2": s2_reg_df,
+            "w_stage3": w_stage3,
         }
 
         model_specs = [
@@ -280,7 +212,7 @@ def main() -> None:
             ("4. Stage1+2: Regime QLGBM", stage2_quantile_weight_signal(s2_reg_df, target_vol=target_vol + 0.04), "tactical"),
             ("5. Causal EMD-TI-LSTM", emd_weights["emd_ti_lstm"], "tactical"),
             ("6. Causal EMD-TI-Macro-LSTM", emd_weights["emd_ti_macro_lstm"], "tactical"),
-            ("7. 3-Stage Hybrid SharpeNet", w_stage3, "tactical"),
+            ("7. Proposed: Monotonic Hybrid", w_stage3, "tactical"),
         ]
 
         results: dict[str, BacktestResult] = {}
@@ -309,7 +241,6 @@ def main() -> None:
                 m["Boot_p_val"] = 1.0
             all_summary.append(m)
 
-            # Sub-period stress test
             for era_name, st, en in SUBPERIODS:
                 r_tot, sh, mdd = eval_subperiod_twr(res, st, en)
                 all_subperiods.append(
@@ -323,7 +254,6 @@ def main() -> None:
                     }
                 )
 
-            # Rolling 5Y & 10Y cohort win-rates vs Vanilla DCA
             if name != "0. Vanilla DCA":
                 for horizon_y in (5, 10):
                     rc = rolling_cohort_win_rate(
@@ -342,14 +272,24 @@ def main() -> None:
                     )
                     all_rolling.append(rc)
 
-        plot_model_showdown(
-            f"{ticker} Full Model Showdown vs. Vanilla DCA ({OOS_START[:4]}-{OOS_END[:4]})",
-            results,
-            f"all_models_{ticker}.png",
+        # Separated, ultra-clean charts for each asset
+        key_4 = {
+            "Vanilla DCA (Benchmark)": results["0. Vanilla DCA"],
+            "Causal EMD-TI-LSTM": results["5. Causal EMD-TI-LSTM"],
+            "Stage 1: HMM + HAR-RV": results["2. Stage1: HMM+HARVol"],
+            "Proposed: Monotonic Hybrid": results["7. Proposed: Monotonic Hybrid"],
+        }
+        plot_clean_wealth_comparison(ticker, key_4, FIG_DIR / f"01_wealth_{ticker}.png")
+        plot_clean_drawdown_comparison(
+            ticker,
+            results["0. Vanilla DCA"],
+            results["2. Stage1: HMM+HARVol"],
+            results["7. Proposed: Monotonic Hybrid"],
+            FIG_DIR / f"02_drawdown_{ticker}.png",
         )
 
-    # --- Multi-Asset Rotation Showdown (SPY + QQQ + US3M) ---
-    print("\n>>> Processing Multi-Asset Rotation (SPY + QQQ + US3M) ...")
+    # --- Multi-Asset Hero Rotation Showdown (SPY + QQQ + US3M) ---
+    print("\n>>> Processing Proposed Hero Multi-Asset Regime Rotator (SPY + QQQ + US3M) ...")
     df_spy = cache["SPY"]["df"]
     df_qqq = cache["QQQ"]["df"]
     common = df_spy.index.intersection(df_qqq.index)
@@ -358,7 +298,7 @@ def main() -> None:
     )
     rf_multi = df_spy.loc[common, "rf_daily"]
 
-    w_multi_hybrid = run_walkforward_stage3_multi_asset(
+    w_multi_hero = run_walkforward_stage3_multi_asset(
         df_spy,
         df_qqq,
         cache["SPY"]["features"],
@@ -367,14 +307,20 @@ def main() -> None:
         cache["QQQ"]["stage1"],
         cache["SPY"]["stage2"],
         cache["QQQ"]["stage2"],
+        cache["SPY"]["w_stage3"],
+        cache["QQQ"]["w_stage3"],
         oos_start_year=2006,
     )
 
+    w_dca_spy = pd.DataFrame({"SPY": 1.0, "QQQ": 0.0}, index=common)
+    w_dca_5050 = pd.DataFrame({"SPY": 0.5, "QQQ": 0.5}, index=common)
+    w_dca_qqq = pd.DataFrame({"SPY": 0.0, "QQQ": 1.0}, index=common)
+
     multi_specs = [
-        ("Vanilla DCA (SPY 100%)", pd.DataFrame({"SPY": 1.0, "QQQ": 0.0}, index=common)),
-        ("Vanilla DCA (QQQ 100%)", pd.DataFrame({"SPY": 0.0, "QQQ": 1.0}, index=common)),
-        ("Vanilla DCA (50/50 SPY+QQQ)", pd.DataFrame({"SPY": 0.5, "QQQ": 0.5}, index=common)),
-        ("3-Stage Hybrid Multi-Asset (SPY+QQQ+US3M)", w_multi_hybrid),
+        ("Vanilla DCA (SPY 100%)", w_dca_spy),
+        ("Vanilla DCA (50/50 SPY+QQQ)", w_dca_5050),
+        ("Vanilla DCA (QQQ 100%)", w_dca_qqq),
+        ("Proposed Hero: Multi-Asset Regime Rotator", w_multi_hero),
     ]
 
     multi_results: dict[str, BacktestResult] = {}
@@ -394,7 +340,7 @@ def main() -> None:
         multi_results[name] = res
         m = evaluate_backtest(res)
         m["Asset"] = "MULTI"
-        if name == "3-Stage Hybrid Multi-Asset (SPY+QQQ+US3M)":
+        if "Proposed Hero" in name:
             boot = block_bootstrap_sharpe_pvalue(
                 res, multi_results["Vanilla DCA (50/50 SPY+QQQ)"], n_boot=1000
             )
@@ -405,15 +351,26 @@ def main() -> None:
             m["Boot_p_val"] = 1.0
         all_summary.append(m)
 
-    plot_model_showdown(
-        f"Multi-Asset Rotation Showdown: SPY + QQQ + US3M ({OOS_START[:4]}-{OOS_END[:4]})",
-        multi_results,
-        "all_models_MULTI.png",
-    )
+    # Multi-asset rolling win-rates vs SPY DCA and 50/50 DCA
+    for bench_label, wb in [("DCA SPY", w_dca_spy), ("DCA 50/50", w_dca_5050), ("DCA QQQ", w_dca_qqq)]:
+        for hy in (5, 10):
+            all_rolling.append(
+                rolling_multi_win_rate(
+                    prices_multi, rf_multi, w_multi_hero, wb, bench_label, horizon_years=hy
+                )
+            )
 
     summary_df = pd.DataFrame(all_summary)
     rolling_df = pd.DataFrame(all_rolling)
     sub_df = pd.DataFrame(all_subperiods)
+
+    # Clean separated visual dashboards
+    plot_multi_asset_hero(multi_results, w_multi_hero, FIG_DIR / "03_multi_asset_hero.png")
+    for a in ("SPY", "QQQ", "MULTI"):
+        plot_metrics_bar_dashboard(a, summary_df, FIG_DIR / f"04_metrics_dashboard_{a}.png")
+    plot_risk_return_scatter(summary_df, FIG_DIR / "05_risk_return_scatter.png")
+    for t in ("SPY", "QQQ"):
+        plot_subperiod_heatmap(sub_df, t, FIG_DIR / f"06_subperiod_heatmap_{t}.png")
 
     summary_df.to_csv(TABLE_DIR / "all_models_summary.csv", index=False)
     rolling_df.to_csv(TABLE_DIR / "all_models_rolling_winrates.csv", index=False)
@@ -433,18 +390,21 @@ def main() -> None:
         "Boot_p_val",
         "Total_Fees",
     ]
-    print("\n" + "=" * 120)
+    print("\n" + "=" * 124)
     print(f"ALL MODELS LEADERBOARD ({OOS_START} to {OOS_END} | $1,000/mo | US3M Cash Yield | 10 bps Fee)")
-    print("=" * 120)
+    print("=" * 124)
     print(summary_df[cols].to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
 
-    print("\n" + "=" * 120)
-    print("ROLLING COHORT WIN-RATES VS. VANILLA DCA (5Y & 10Y HORIZONS)")
-    print("=" * 120)
-    print(rolling_df.to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
+    print("\n" + "=" * 124)
+    print("HIGHLIGHT ROLLING COHORT WIN-RATES VS. VANILLA DCA (5Y & 10Y)")
+    print("=" * 124)
+    hl = rolling_df[
+        rolling_df["Strategy"].str.contains("Vol Targeting|HMM|Monotonic|Hero Rotator|EMD-TI-Macro")
+    ]
+    print(hl.to_string(index=False, float_format=lambda x: f"{x:,.2f}"))
 
-    print("\nSaved tables to:", TABLE_DIR)
-    print("Saved figures to:", FIG_DIR)
+    print("\nSaved clean separated figures to:", FIG_DIR)
+    print("Saved tables to:", TABLE_DIR)
 
 
 if __name__ == "__main__":
