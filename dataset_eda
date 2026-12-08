@@ -1,0 +1,329 @@
+# %% 0. Setup
+import itertools
+import time
+import warnings
+
+import matplotlib
+SAVE_FIGS = True  # True: save PNGs to ./figures (no windows). False: open windows / VS Code inline
+if SAVE_FIGS:
+    matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yfinance as yf
+from scipy import stats
+from sklearn.metrics import mean_absolute_percentage_error, mean_squared_error
+from statsmodels.graphics.tsaplots import plot_acf, plot_pacf
+from statsmodels.stats.diagnostic import acorr_ljungbox, het_arch
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.seasonal import STL, seasonal_decompose
+from statsmodels.tsa.stattools import adfuller, kpss
+
+warnings.filterwarnings("ignore")
+pd.set_option("display.width", 160)
+
+TICKER = "SPY"
+START = "1995-01-01"
+TEST_MONTHS = 12
+
+from pathlib import Path
+OUT = Path("figures")
+OUT.mkdir(exist_ok=True)
+_n = 0
+
+
+def show():
+    global _n
+    if SAVE_FIGS:
+        _n += 1
+        f = OUT / f"fig_{_n:02d}.png"
+        plt.savefig(f, dpi=130, bbox_inches="tight")
+        plt.close("all")
+        print(f"[saved] {f.resolve()}")
+    else:
+        plt.show()
+
+
+# %% 1. Load data (monthly close, complete months only)
+raw = yf.download(TICKER, start=START, auto_adjust=True, progress=False)
+if isinstance(raw.columns, pd.MultiIndex):
+    raw.columns = raw.columns.get_level_values(0)
+
+try:
+    y = raw["Close"].resample("ME").last().dropna()
+except ValueError:  # pandas < 2.2
+    y = raw["Close"].resample("M").last().dropna()
+
+y.index = y.index.to_period("M").to_timestamp()  # month-start index
+if y.index[-1] >= pd.Timestamp.today().to_period("M").to_timestamp():
+    y = y.iloc[:-1]  # drop the current, incomplete month
+y = y.asfreq("MS")
+y.name = "y"
+
+logy = np.log(y)
+ret = logy.diff().dropna()  # monthly log return
+
+print(f"{TICKER}: {y.index[0]:%Y-%m} -> {y.index[-1]:%Y-%m}  ({len(y)} months)")
+print(y.describe().round(2))
+
+
+# %% 2. EDA: level, log, returns, volatility, distribution
+fig, ax = plt.subplots(3, 2, figsize=(13, 11))
+
+ax[0, 0].plot(y)
+ax[0, 0].set_title("Price (level)")
+
+ax[0, 1].plot(logy)
+ax[0, 1].set_title("log(Price)  -> roughly linear = exponential growth")
+
+ax[1, 0].plot(ret)
+ax[1, 0].set_title("Monthly log return")
+
+roll = y.rolling(12)
+ax[1, 1].plot(roll.mean(), label="rolling mean (12m)")
+ax[1, 1].plot(roll.std(), label="rolling std (12m)")
+ax[1, 1].set_title("Price: std grows with level? (-> multiplicative)")
+ax[1, 1].legend()
+
+ax[2, 0].hist(ret, bins=40, density=True, alpha=0.7)
+xs = np.linspace(ret.min(), ret.max(), 200)
+ax[2, 0].plot(xs, stats.norm.pdf(xs, ret.mean(), ret.std()), "r--", label="Normal")
+ax[2, 0].set_title("Return distribution")
+ax[2, 0].legend()
+
+stats.probplot(ret, dist="norm", plot=ax[2, 1])
+ax[2, 1].set_title("QQ-plot of returns (fat tails?)")
+
+plt.tight_layout()
+show()
+
+jb_stat, jb_p = stats.jarque_bera(ret)
+print(f"Return skew={ret.skew():.3f}  excess kurtosis={ret.kurt():.3f}  "
+      f"Jarque-Bera p={jb_p:.4g}  (p<0.05 -> not normal)")
+
+
+# %% 3. ACF / PACF
+fig, ax = plt.subplots(2, 3, figsize=(15, 7))
+plot_acf(y, lags=36, ax=ax[0, 0], title="ACF  price")
+plot_acf(ret, lags=36, ax=ax[0, 1], title="ACF  log return")
+plot_acf(ret**2, lags=36, ax=ax[0, 2], title="ACF  squared return (volatility clustering)")
+plot_pacf(y, lags=36, ax=ax[1, 0], title="PACF price")
+plot_pacf(ret, lags=36, ax=ax[1, 1], title="PACF log return")
+plot_pacf(ret**2, lags=36, ax=ax[1, 2], title="PACF squared return")
+plt.tight_layout()
+show()
+
+
+# %% 4. Stationarity tests (ADF + KPSS)
+# ADF : H0 = unit root (non-stationary).  p < 0.05 -> stationary evidence
+# KPSS: H0 = stationary.                  p < 0.05 -> NON-stationary evidence
+def stationarity(x, name):
+    x = x.dropna()
+    adf_p = adfuller(x, autolag="AIC")[1]
+    kpss_p = kpss(x, regression="c", nlags="auto")[1]
+    if adf_p < 0.05 and kpss_p >= 0.05:
+        verdict = "stationary"
+    elif adf_p >= 0.05 and kpss_p < 0.05:
+        verdict = "NON-stationary"
+    else:
+        verdict = "inconclusive (tests disagree)"
+    return {"series": name, "ADF p": adf_p, "KPSS p": kpss_p, "verdict": verdict}
+
+
+tests = pd.DataFrame([
+    stationarity(y, "price"),
+    stationarity(logy, "log price"),
+    stationarity(y.diff(), "diff(price)"),
+    stationarity(ret, "log return = diff(log price)"),
+    stationarity(logy.diff(12), "seasonal diff(log price, 12)"),
+])
+print(tests.round(4).to_string(index=False))
+
+print("\nLjung-Box on returns (p<0.05 -> autocorrelation) :")
+print(acorr_ljungbox(ret, lags=[6, 12, 24], return_df=True).round(4))
+print("\nLjung-Box on squared returns (p<0.05 -> volatility clustering) :")
+print(acorr_ljungbox(ret**2, lags=[6, 12, 24], return_df=True).round(4))
+lm, lm_p, _, _ = het_arch(ret, nlags=12)
+print(f"\nARCH-LM test p={lm_p:.4g}  (p<0.05 -> ARCH effect, consider GARCH)")
+
+
+# %% 5. Seasonality check
+by_month = [ret[ret.index.month == m].values for m in range(1, 13)]
+kw_stat, kw_p = stats.kruskal(*by_month)
+print(f"Kruskal-Wallis (return differs by month?) p={kw_p:.4f}  (p<0.05 -> seasonal effect)")
+
+fig, ax = plt.subplots(figsize=(9, 4))
+ret.groupby(ret.index.month).mean().mul(100).plot.bar(ax=ax)
+ax.set_title("Average monthly log return by calendar month (%)")
+ax.set_xlabel("month")
+plt.tight_layout()
+show()
+
+
+# %% 6. Additive vs Multiplicative decomposition
+dec_add = seasonal_decompose(y, model="additive", period=12)
+dec_mul = seasonal_decompose(y, model="multiplicative", period=12)
+
+
+def plot_dec(dec, title):
+    fig, ax = plt.subplots(4, 1, figsize=(11, 9), sharex=True)
+    for a, (name, s) in zip(ax, [("observed", dec.observed), ("trend", dec.trend),
+                                 ("seasonal", dec.seasonal), ("resid", dec.resid)]):
+        a.plot(s)
+        a.set_ylabel(name)
+    ax[0].set_title(title)
+    plt.tight_layout()
+    show()
+
+
+plot_dec(dec_add, "Additive decomposition")
+plot_dec(dec_mul, "Multiplicative decomposition")
+
+
+def seasonal_strength(seasonal, resid):
+    """Hyndman: Fs = max(0, 1 - Var(R) / Var(S + R)); 0 = no seasonality, 1 = strong."""
+    d = pd.concat([seasonal, resid], axis=1).dropna()
+    s, r = d.iloc[:, 0], d.iloc[:, 1]
+    return max(0.0, 1 - r.var() / (s + r).var())
+
+
+fs_add = seasonal_strength(dec_add.seasonal, dec_add.resid)
+fs_mul = seasonal_strength(np.log(dec_mul.seasonal), np.log(dec_mul.resid))
+
+add_resid = dec_add.resid.dropna()
+trend_aligned = dec_add.trend.loc[add_resid.index]
+half = len(add_resid) // 2
+std_ratio = add_resid.iloc[half:].std() / add_resid.iloc[:half].std()
+corr_level = add_resid.abs().corr(trend_aligned)
+
+rel_add = (add_resid / trend_aligned).std()
+rel_mul = (dec_mul.resid.dropna() - 1).std()
+
+print(f"Seasonal strength   additive={fs_add:.3f}   multiplicative(log)={fs_mul:.3f}")
+print(f"Additive residual: std(2nd half)/std(1st half) = {std_ratio:.2f}   "
+      f"corr(|resid|, trend) = {corr_level:.2f}")
+print(f"Residual size relative to trend: additive={rel_add:.4f}  multiplicative={rel_mul:.4f}")
+
+if std_ratio > 1.5 or corr_level > 0.5:
+    print("-> Additive residual grows with the level: use MULTIPLICATIVE (or model log price).")
+else:
+    print("-> Residual scale is stable: ADDITIVE is acceptable.")
+
+# STL on log price (additive on log == multiplicative on level), robust to outliers
+stl = STL(logy, period=12, robust=True).fit()
+stl.plot()
+plt.suptitle("STL on log(price)", y=1.02)
+show()
+
+
+# %% 7. Benchmark: which model family actually forecasts better?
+train, test = y.iloc[:-TEST_MONTHS], y.iloc[-TEST_MONTHS:]
+logtr = np.log(train)
+h = len(test)
+
+
+def metrics(actual, pred):
+    return {
+        "MAPE %": mean_absolute_percentage_error(actual, pred) * 100,
+        "RMSE": np.sqrt(mean_squared_error(actual, pred)),
+    }
+
+
+# --- Multi-step: forecast all 12 months from one origin
+fc = {}
+
+fc["Naive (last value)"] = pd.Series(train.iloc[-1], index=test.index)
+
+drift = (logtr.iloc[-1] - logtr.iloc[0]) / (len(logtr) - 1)
+fc["Drift (log)"] = pd.Series(np.exp(logtr.iloc[-1] + drift * np.arange(1, h + 1)), index=test.index)
+
+# Log-linear trend x multiplicative seasonal (the original idea, but fitted directly
+# on log price, no centered moving average -> no look-ahead)
+t_tr = np.arange(len(logtr))
+slope, intercept = np.polyfit(t_tr, logtr.values, 1)
+dec_tr = seasonal_decompose(logtr, model="additive", period=12)
+s_month = dec_tr.seasonal.groupby(dec_tr.seasonal.index.month).mean()
+t_te = np.arange(len(logtr), len(logtr) + h)
+fc["Log-trend x Seasonal"] = pd.Series(
+    np.exp(intercept + slope * t_te + s_month.reindex(test.index.month).values), index=test.index)
+
+
+_cache = {}
+
+
+def search_arima(series, seasonal):
+    """Small AIC grid (cached, so it runs once). ARIMA(p,1,q) on log price with drift ('t')."""
+    if seasonal in _cache:
+        return _cache[seasonal]
+    if seasonal:
+        grid = [((p, 1, q), (P, 0, Q, 12))
+                for p, q in itertools.product(range(2), range(2))
+                for P, Q in [(1, 0), (0, 1)]]
+    else:
+        grid = [((p, 1, q), (0, 0, 0, 0)) for p, q in itertools.product(range(3), range(3))]
+    kind = "SARIMA" if seasonal else "ARIMA"
+    t0 = time.time()
+    best_aic, best = np.inf, None
+    for i, (order, so) in enumerate(grid, 1):
+        try:
+            res = ARIMA(series, order=order, seasonal_order=so, trend="t").fit()
+        except Exception:
+            continue
+        print(f"  [{kind} {i}/{len(grid)}] {order}{so if seasonal else ''} "
+              f"AIC={res.aic:.1f}  ({time.time() - t0:.0f}s)", flush=True)
+        if res.aic < best_aic:
+            best_aic, best = res.aic, (order, so, res)
+    _cache[seasonal] = best
+    return best
+
+
+for name, seasonal in [("ARIMA", False), ("SARIMA", True)]:
+    order, so, res = search_arima(logtr, seasonal)
+    print(f"{name} best: order={order} seasonal={so} AIC={res.aic:.1f}", flush=True)
+    fc[f"{name}{order}{so if seasonal else ''}"] = np.exp(res.get_forecast(h).predicted_mean).set_axis(test.index)
+
+multi = pd.DataFrame({k: metrics(test, v) for k, v in fc.items()}).T
+print("\n=== Multi-step (12 months ahead from one origin) ===")
+print(multi.round(2), flush=True)
+
+
+# --- Rolling one-step-ahead: parameters fixed from the train fit,
+#     state updated with each new actual month (no refit -> fast)
+def rolling_one_step(res0):
+    res, preds = res0, []
+    for i in range(h):
+        preds.append(np.exp(res.forecast(1).iloc[0]))
+        res = res.append(logy.iloc[len(train) + i: len(train) + i + 1], refit=False)  # slice keeps the freq
+    return pd.Series(preds, index=test.index)
+
+
+ar_order, _, ar_res = search_arima(logtr, False)
+sar_order, sar_so, sar_res = search_arima(logtr, True)
+
+roll = {
+    "Naive (last value)": y.shift(1).loc[test.index],
+    f"ARIMA{ar_order}": rolling_one_step(ar_res),
+    f"SARIMA{sar_order}{sar_so}": rolling_one_step(sar_res),
+}
+one = pd.DataFrame({k: metrics(test, v) for k, v in roll.items()}).T
+print("\n=== Rolling one-step-ahead ===")
+print(one.round(2), flush=True)
+
+fig, ax = plt.subplots(2, 1, figsize=(12, 9))
+ax[0].plot(test, "k-o", label="Actual")
+for k, v in fc.items():
+    ax[0].plot(v, "--", label=k)
+ax[0].set_title("Multi-step 12m forecast")
+ax[0].legend(fontsize=8)
+ax[0].grid(True)
+
+ax[1].plot(test, "k-o", label="Actual")
+for k, v in roll.items():
+    ax[1].plot(v, "--", label=k)
+ax[1].set_title("Rolling one-step-ahead")
+ax[1].legend(fontsize=8)
+ax[1].grid(True)
+plt.tight_layout()
+show()
+
+# Read the result against the Naive row: a model that cannot beat Naive has no real skill.
