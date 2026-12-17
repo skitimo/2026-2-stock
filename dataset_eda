@@ -23,7 +23,7 @@ warnings.filterwarnings("ignore")
 pd.set_option("display.width", 160)
 
 TICKER = "SPY"
-START = "1995-01-01"
+START = "1996-01-01"
 TEST_MONTHS = 12
 
 from pathlib import Path
